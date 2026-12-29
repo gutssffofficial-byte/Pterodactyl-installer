@@ -9,9 +9,10 @@ set -Eeuo pipefail
 PANEL_DIR=/var/www/pterodactyl
 LOG=/var/log/gutss-installer.log
 INFO=/root/gutss-panel-info.txt
-TZ_NAME="${TZ_NAME:-Asia/Kolkata}"
+TZ_NAME="${TZ_NAME:-}"
 PORTS="${PORTS:-25565-25600}"
-PANEL="" WINGS="" CF_TOKEN=""
+PANEL="" WINGS="" CF_TOKEN="" PANEL_MAJOR=1
+ADMIN_USER=admin ADMIN_EMAIL="" ADMIN_PASS="" NODE_NAME="" LOC_SHORT="" LOC_LONG=""
 export DEBIAN_FRONTEND=noninteractive COMPOSER_ALLOW_SUPERUSER=1
 
 R='\e[31m' G='\e[32m' Y='\e[33m' C='\e[36m' B='\e[1m' N='\e[0m'
@@ -111,6 +112,73 @@ check_dns() {
   done
 }
 
+ask_version() {
+  echo "Panel version:"
+  echo "  1) v1.x  - Blueprint + themes chalte hain [default]"
+  echo "  2) v2.x  - naya panel, Blueprint NAHI chalta"
+  if [[ "$(ask "Choose [1]:")" == 2 ]]; then PANEL_MAJOR=2; else PANEL_MAJOR=1; fi
+}
+
+ask_admin() {
+  local u e p p2
+  while true; do
+    u=$(ask "Admin username [admin]:"); u=${u:-admin}; u=${u,,}
+    [[ $u =~ ^[a-z0-9]([a-z0-9_.-]*[a-z0-9])?$ ]] && break
+    warn "Sirf a-z 0-9 _ . - (shuru/end me letter ya number)"
+  done
+  while true; do
+    e=$(ask "Admin email [admin@$PANEL]:"); e=${e:-admin@$PANEL}
+    [[ $e =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]] && break
+    warn "Sahi email daalo"
+  done
+  while true; do
+    read -rsp "Password (ENTER = auto): " p; echo
+    [[ -z $p ]] && break
+    if (( ${#p} >= 8 )) && [[ $p =~ [[:upper:]] && $p =~ [[:lower:]] && $p =~ [[:digit:]] ]]; then
+      read -rsp "Password dobara: " p2; echo
+      [[ $p == "$p2" ]] && break
+      warn "Match nahi hua"
+    else
+      warn "8+ characters, 1 capital, 1 small, 1 number chahiye"
+    fi
+  done
+  ADMIN_USER=$u ADMIN_EMAIL=$e ADMIN_PASS=$p
+}
+
+json_get() { sed -n "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/p" | head -n1; }
+
+# VPS ki IP location se node name, location aur timezone
+detect_location() {
+  local j city cc tz
+  j=$(curl -4 -fsS --max-time 10 https://ipinfo.io/json || true)
+  city=$(json_get city <<<"$j" | tr -cd 'A-Za-z0-9 -' | tr ' ' '-')
+  cc=$(json_get country <<<"$j" | tr -cd 'A-Za-z')
+  tz=$(json_get timezone <<<"$j" | tr -cd 'A-Za-z0-9_/+-')
+  city=${city:-Home}; cc=${cc:-XX}
+  NODE_NAME="$city-$cc-Node"
+  LOC_SHORT="${cc,,}-${city,,}"
+  LOC_LONG="$city, $cc"
+  TZ_NAME=${TZ_NAME:-${tz:-Asia/Kolkata}}
+}
+
+ask_node() {
+  local n
+  detect_location
+  n=$(ask "Node name [$NODE_NAME]:" | tr -cd 'A-Za-z0-9 _.-')
+  NODE_NAME=${n:-$NODE_NAME}
+}
+
+# Chune hue major version ka sabse naya stable tag
+latest_tag() {
+  local tag fallback=v1.15.3
+  [[ $PANEL_MAJOR == 2 ]] && fallback=v2.0.0
+  tag=$(curl -fsS --max-time 15 "https://api.github.com/repos/pterodactyl/panel/releases?per_page=50" \
+    | grep -oE "\"tag_name\": *\"v$PANEL_MAJOR\.[0-9]+\.[0-9]+\"" | head -n1 | cut -d'"' -f4 || true)
+  echo "${tag:-$fallback}"
+}
+
+panel_version() { sed -n "s/.*'version' => '\([^']*\)'.*/\1/p" "$PANEL_DIR/config/app.php" 2>/dev/null | head -n1; }
+
 # ---------------- Panel ----------------
 add_repos() {
   apt_get update
@@ -139,7 +207,7 @@ install_deps() {
 
 download_panel() {
   mkdir -p "$PANEL_DIR"; cd "$PANEL_DIR"
-  curl -fsSL -o panel.tar.gz https://github.com/pterodactyl/panel/releases/latest/download/panel.tar.gz
+  curl -fsSL -o panel.tar.gz "https://github.com/pterodactyl/panel/releases/download/$(latest_tag)/panel.tar.gz"
   tar -xzf panel.tar.gz; rm panel.tar.gz
   chmod -R 755 storage/* bootstrap/cache/
   [[ -f .env ]] || cp .env.example .env
@@ -173,7 +241,7 @@ set_env() {
 
 configure_panel() {
   cd "$PANEL_DIR"
-  art p:environment:setup author="admin@$PANEL" url="https://$PANEL" timezone="$TZ_NAME" \
+  art p:environment:setup author="$ADMIN_EMAIL" url="https://$PANEL" timezone="${TZ_NAME:-Asia/Kolkata}" \
     cache=redis session=redis queue=redis redis-host=127.0.0.1 redis-pass=null redis-port=6379 \
     settings-ui=true telemetry=false
   art p:environment:database host=127.0.0.1 port=3306 database=panel username=pterodactyl password="$DB_PASS"
@@ -276,38 +344,37 @@ EOF
 
 create_admin() {
   cd "$PANEL_DIR"
-  local a=(--email="admin@$PANEL" --username=admin --name-first=Admin --name-last=User --admin=1)
+  local a=(--email="$ADMIN_EMAIL" --username="$ADMIN_USER" --name-first=Admin --name-last=User --admin=1)
   if php artisan help p:user:make | grep -q -- '--password'; then
-    php artisan p:user:make "${a[@]}" --password="$1" --no-interaction
+    php artisan p:user:make "${a[@]}" --password="$ADMIN_PASS" --no-interaction
   else
-    printf '%s\n' "$1" | php artisan p:user:make "${a[@]}"
+    printf '%s\n' "$ADMIN_PASS" | php artisan p:user:make "${a[@]}"
   fi
 }
 
 panel_install() {
   if [[ -f $INFO ]]; then warn "Panel pehle se installed hai (update ke liye option 4)."; return 0; fi
-  local pass
   step "Repositories add ho rahi hain" add_repos
   step "PHP, MariaDB, Redis, Nginx install" install_deps
   DB_PASS=$(openssl rand -hex 16)
-  pass="Gf$(openssl rand -hex 6)9A"
+  ADMIN_PASS=${ADMIN_PASS:-"Gf$(openssl rand -hex 6)9A"}
   step "Panel download + composer" download_panel
   step "Database setup" setup_db
   step "Panel configure + migrate" configure_panel
   step "Queue worker + cron" panel_services
   if [[ -z $CF_TOKEN ]]; then step "Panel SSL certificate" get_ssl "$PANEL"; fi
   step "Nginx setup" setup_nginx
-  if ! create_admin "$pass" >>"$LOG" 2>&1; then
+  if ! create_admin >>"$LOG" 2>&1; then
     warn "Auto admin nahi bana, khud details bharo:"
     (cd "$PANEL_DIR" && php artisan p:user:make) || warn "Baad me option 5 use karo."
-    pass="(jo aapne type kiya)"
+    ADMIN_PASS="(jo aapne type kiya)"
   fi
   cat >"$INFO" <<EOF
 MADE BY GUTSS_FF
 Panel    : https://$PANEL
-Username : admin
-Email    : admin@$PANEL
-Password : $pass
+Username : $ADMIN_USER
+Email    : $ADMIN_EMAIL
+Password : $ADMIN_PASS
 DB Pass  : $DB_PASS
 EOF
   chmod 600 "$INFO"
@@ -383,10 +450,10 @@ create_node() {
   cd "$PANEL_DIR"
   local loc mem disk port=8080 proxy=0
   if [[ -n $CF_TOKEN ]]; then port=443 proxy=1; fi
-  loc=$(db "SELECT id FROM locations WHERE short='gutss' LIMIT 1")
+  loc=$(db "SELECT id FROM locations WHERE short='$LOC_SHORT' LIMIT 1")
   if [[ -z $loc ]]; then
-    php artisan p:location:make --short=gutss --long="GUTSS_FF Location" --no-interaction >>"$LOG" 2>&1
-    loc=$(db "SELECT id FROM locations WHERE short='gutss' LIMIT 1")
+    php artisan p:location:make --short="$LOC_SHORT" --long="$LOC_LONG" --no-interaction >>"$LOG" 2>&1
+    loc=$(db "SELECT id FROM locations WHERE short='$LOC_SHORT' LIMIT 1")
   fi
   NODE_ID=$(db "SELECT id FROM nodes WHERE fqdn='$WINGS' LIMIT 1")
   if [[ -z $NODE_ID ]]; then
@@ -394,7 +461,7 @@ create_node() {
     disk=$(( $(df -BM --output=avail / | tail -1 | tr -dc 0-9) - 5120 ))
     if (( mem < 512 )); then mem=512; fi
     if (( disk < 2048 )); then disk=2048; fi
-    if ! art p:node:make name=GUTSS-Node description="Made by GUTSS_FF" locationId="$loc" \
+    if ! art p:node:make name="$NODE_NAME" description="Made by GUTSS_FF" locationId="$loc" \
         fqdn="$WINGS" public=1 scheme=https proxy=$proxy maintenance=0 maxMemory=$mem \
         overallocateMemory=0 maxDisk=$disk overallocateDisk=0 uploadSize=100 \
         daemonListeningPort=$port daemonSFTPPort=2022 daemonBase=/var/lib/pterodactyl/volumes >>"$LOG" 2>&1
@@ -474,6 +541,8 @@ full_install() {
   [[ $PANEL != "$WINGS" ]] || die "Dono domain alag hone chahiye."
   ask_token
   check_dns "$PANEL" "$WINGS"
+  if [[ ! -f $INFO ]]; then ask_version; ask_admin; fi
+  ask_node
   panel_install
   tunnel_setup
   wings_local
@@ -485,6 +554,8 @@ panel_only() {
   PANEL=$(ask_domain "Panel domain:")
   ask_token
   check_dns "$PANEL"
+  if [[ ! -f $INFO ]]; then ask_version; ask_admin; fi
+  detect_location
   panel_install
   tunnel_setup
   finish
@@ -503,16 +574,87 @@ backup() {
 
 update_all() {
   if [[ -f $PANEL_DIR/artisan ]]; then
+    local cur tag
+    cur=$(panel_version)
+    [[ $cur =~ ^[12]\. ]] || { warn "Panel version pata nahi chala, update roka."; return 0; }
+    PANEL_MAJOR=${cur%%.*}
+    tag=$(latest_tag)
     backup
-    (cd "$PANEL_DIR" && php artisan p:upgrade)
+    (cd "$PANEL_DIR" && php artisan p:upgrade --release="${tag#v}")
     chown -R www-data:www-data "$PANEL_DIR"
     systemctl restart pteroq
+    if [[ -f $PANEL_DIR/.blueprintrc ]]; then warn "Update ke baad Blueprint/theme dobara lagane pad sakte hain."; fi
   fi
   if command -v wings >/dev/null; then
     step "Wings update" install_wings_bin
     systemctl restart wings
   fi
   ok "Update ho gaya"
+}
+
+# ---------------- Blueprint / Themes / Tools ----------------
+node_deps() {
+  apt_get install ca-certificates curl git gnupg unzip wget zip
+  mkdir -p /etc/apt/keyrings
+  curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg
+  echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" >/etc/apt/sources.list.d/nodesource.list
+  apt_get update
+  apt_get install nodejs
+  npm i -g yarn
+}
+
+blueprint_files() {
+  cd "$PANEL_DIR"
+  curl -fsSL -o release.zip https://github.com/BlueprintFramework/framework/releases/latest/download/release.zip
+  unzip -o release.zip
+  yarn install
+  printf 'WEBUSER="www-data";\nOWNERSHIP="www-data:www-data";\nUSERSHELL="/bin/bash";\n' >.blueprintrc
+  chmod +x blueprint.sh
+}
+
+install_blueprint() {
+  has_panel || return 0
+  [[ $(panel_version) == 1.* ]] || { warn "Blueprint sirf Panel 1.x par chalta hai."; return 0; }
+  backup
+  step "Node.js 22 + Yarn" node_deps
+  step "Blueprint download + yarn install" blueprint_files
+  (cd "$PANEL_DIR" && bash blueprint.sh) || warn "Blueprint error, upar ka message dekho."
+}
+
+install_theme() {
+  command -v blueprint >/dev/null || { warn "Pehle Blueprint install karo."; return 0; }
+  local src name
+  src=$(ask ".blueprint file ka URL ya path:")
+  name=${src%%\?*}; name=${name##*/}
+  [[ $name =~ ^[A-Za-z0-9_-]+\.blueprint$ ]] || { warn "File .blueprint honi chahiye"; return 0; }
+  if [[ $src == https://* ]]; then
+    curl -fsSL -o "$PANEL_DIR/$name" "$src" || { warn "Download fail"; return 0; }
+  else
+    cp "$src" "$PANEL_DIR/$name" || { warn "File nahi mili"; return 0; }
+  fi
+  backup
+  (cd "$PANEL_DIR" && blueprint -install "${name%.blueprint}") || warn "Install fail"
+}
+
+jishnu_tools() {
+  warn "Ye THIRD-PARTY script hai (codes.jishnu.site), is installer ka hissa nahi."
+  warn "Iska asli code password ke peeche hai, check nahi ho sakta, aur root par chalta hai."
+  [[ "$(ask "Apne risk par chalana ho to YES likho:")" == YES ]] || return 0
+  if [[ -f $PANEL_DIR/artisan ]]; then backup; fi
+  bash <(curl -fsSL https://codes.jishnu.site) || warn "Script error ke saath band hui"
+}
+
+addons_menu() {
+  echo "  1) Blueprint install (official)"
+  echo "  2) Theme / Extension install (.blueprint)"
+  echo "  3) Jishnu Tools: blueprint, theme, tools (third-party)"
+  echo "  0) Back"
+  case "$(ask "Option:")" in
+    1) install_blueprint ;;
+    2) install_theme ;;
+    3) jishnu_tools ;;
+    *) return 0 ;;
+  esac
 }
 
 new_admin() { has_panel || return 0; (cd "$PANEL_DIR" && php artisan p:user:make) || warn "User nahi bana"; }
@@ -574,7 +716,8 @@ main() {
    7) Status check
    8) Backup
    9) Restart services
-  10) Uninstall
+  10) Blueprint / Themes / Tools
+  11) Uninstall
    0) Exit
 MENU
     case "$(ask "Option:")" in
@@ -587,7 +730,8 @@ MENU
       7) status ;;
       8) backup ;;
       9) restart_all ;;
-      10) uninstall ;;
+      10) addons_menu ;;
+      11) uninstall ;;
       0) echo "Bye! MADE BY GUTSS_FF"; exit 0 ;;
       *) warn "Galat option" ;;
     esac
